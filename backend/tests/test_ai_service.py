@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock, patch
 
 from google.genai.errors import ServerError
 
@@ -9,6 +9,7 @@ from app.services.ai_service import (
     AIServiceUnavailable,
     GeminiAIProvider,
     _build_tutoring_prompt,
+    generate_ai_response,
 )
 
 
@@ -221,6 +222,72 @@ class GeminiAIProviderTests(unittest.IsolatedAsyncioTestCase):
             await provider.generate_response("Question", "explain", [])
 
         generate_content.assert_awaited_once()
+
+    async def test_close_uses_sdk_cleanup_methods_once(self):
+        async_client = SimpleNamespace(aclose=AsyncMock())
+        sdk_client = SimpleNamespace(
+            aio=async_client,
+            close=Mock(),
+        )
+        with (
+            patch("app.services.ai_service.os.getenv", return_value="unit-test-key"),
+            patch(
+                "app.services.ai_service.genai.Client",
+                return_value=sdk_client,
+            ) as create_client,
+        ):
+            provider = GeminiAIProvider()
+
+            await provider.close()
+            await provider.close()
+
+        create_client.assert_called_once_with(api_key="unit-test-key")
+        async_client.aclose.assert_awaited_once_with()
+        sdk_client.close.assert_called_once_with()
+
+    async def test_sync_sdk_cleanup_runs_if_async_cleanup_fails(self):
+        async_client = SimpleNamespace(
+            aclose=AsyncMock(side_effect=RuntimeError("Async cleanup failed."))
+        )
+        sdk_client = SimpleNamespace(
+            aio=async_client,
+            close=Mock(),
+        )
+        with (
+            patch("app.services.ai_service.os.getenv", return_value="unit-test-key"),
+            patch(
+                "app.services.ai_service.genai.Client",
+                return_value=sdk_client,
+            ),
+        ):
+            provider = GeminiAIProvider()
+
+            with self.assertRaisesRegex(RuntimeError, "^Async cleanup failed\\.$"):
+                await provider.close()
+
+        async_client.aclose.assert_awaited_once_with()
+        sdk_client.close.assert_called_once_with()
+
+
+class AIProviderFactoryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_generate_ai_response_uses_the_injected_provider(self):
+        provider = SimpleNamespace(
+            generate_response=AsyncMock(return_value="AI response")
+        )
+
+        response = await generate_ai_response(
+            provider,
+            message="Question",
+            mode="explain",
+            history=[],
+        )
+
+        self.assertEqual(response, "AI response")
+        provider.generate_response.assert_awaited_once_with(
+            message="Question",
+            mode="explain",
+            history=[],
+        )
 
 
 if __name__ == "__main__":

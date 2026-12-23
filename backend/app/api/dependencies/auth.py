@@ -1,11 +1,14 @@
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 import httpx
-from fastapi import Header, HTTPException
+from fastapi import Header, HTTPException, Request
 from supabase import AuthApiError, AuthRetryableError, Client
 
-from app.database.supabase_client import create_user_supabase_client
+from app.database.supabase_client import (
+    UserSupabaseClientResource,
+    create_user_supabase_client,
+)
 
 
 @dataclass(frozen=True)
@@ -23,6 +26,7 @@ def _unauthorized() -> HTTPException:
 
 
 def get_authenticated_user(
+    request: Request,
     authorization: str | None = Header(default=None),
 ) -> Iterator[AuthenticatedUser]:
     parts = authorization.split() if authorization else []
@@ -30,14 +34,20 @@ def get_authenticated_user(
         raise _unauthorized()
 
     access_token = parts[1]
+    client_factory: Callable[[str], UserSupabaseClientResource] = getattr(
+        request.app.state,
+        "user_supabase_client_factory",
+        create_user_supabase_client,
+    )
     try:
-        client = create_user_supabase_client(access_token)
+        resource = client_factory(access_token)
     except RuntimeError:
         raise HTTPException(
             status_code=503,
             detail="Authentication service is not configured.",
         ) from None
 
+    client = resource.client
     try:
         try:
             response = client.auth.get_user(access_token)
@@ -63,4 +73,4 @@ def get_authenticated_user(
             supabase=client,
         )
     finally:
-        client.auth.close()
+        resource.close()

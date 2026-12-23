@@ -1,0 +1,6 @@
+# Intended project Python requirement: >=3.12.
+-r requirements.txt
+
+# Test dependencies.
+pytest>=9.1.1,<10.0
+starlette>=0.46.0,<2.0

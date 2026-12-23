@@ -18,6 +18,25 @@ Open [http://localhost:3000](http://localhost:3000) with your browser to see the
 
 You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
 
+## Android foundation
+
+The Capacitor application ID `com.pranexa.app` is provisional and must be
+confirmed before release. The native project requires Android Studio, an Android
+SDK with platform 36, and JDK 21 (Android Studio provides a compatible JDK).
+
+`npm run mobile:build` creates a static export in `mobile-out/` and repairs
+Windows-generated Next.js segment paths when needed. `npm run mobile:sync`
+rebuilds the export and copies it into the Android project with Capacitor.
+Both use Next.js's `.next/` build directory, so do not run them concurrently
+with the development server or another build. The normal `npm run dev` and
+`npm run build` remain web workflows.
+
+Next.js public build-time configuration is embedded in the mobile bundle and
+must never contain secrets. Supply appropriate public Supabase and API values
+before building; a successful export or sync does not verify authentication,
+API access, WebView behavior, or release readiness. The generated Android
+project must be synced before it can be built.
+
 This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
 
 ## Learn More
