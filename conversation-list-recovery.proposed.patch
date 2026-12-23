@@ -1,0 +1,157 @@
+diff --git a/frontend/app/page.tsx b/frontend/app/page.tsx
+--- a/frontend/app/page.tsx
++++ b/frontend/app/page.tsx
+@@ -50,22 +50,29 @@
+   const [conversationId, setConversationId] = useState<string | null>(null);
+   const [conversations, setConversations] = useState<Conversation[]>([]);
+   const [conversationsLoading, setConversationsLoading] = useState(true);
++  const [conversationListReloadKey, setConversationListReloadKey] = useState(0);
++  const [conversationListError, setConversationListError] = useState<string | null>(null);
+   const [conversationMessagesLoading, setConversationMessagesLoading] = useState(false);
+   const [conversationLoadError, setConversationLoadError] = useState<string | null>(null);
+   const conversationLoadGeneration = useRef(0);
++  const conversationListRequestGeneration = useRef(0);
++  const sessionUserIdRef = useRef<string | null>(null);
++  const authGenerationRef = useRef(0);
+ 
+   useEffect(() => {
+     let isMounted = true;
++    let receivedAuthState = false;
+ 
+     const initializeSession = async () => {
+       const {
+         data: { session: activeSession },
+       } = await supabase.auth.getSession();
+ 
+-      if (!isMounted) {
++      if (!isMounted || receivedAuthState) {
+         return;
+       }
+ 
++      sessionUserIdRef.current = activeSession?.user.id ?? null;
+       setSession(activeSession);
+       setSessionLoading(false);
+     };
+@@ -79,9 +86,20 @@
+         return;
+       }
+ 
++      receivedAuthState = true;
++      const nextUserId = nextSession?.user.id ?? null;
++      if (sessionUserIdRef.current !== nextUserId) {
++        sessionUserIdRef.current = nextUserId;
++        authGenerationRef.current += 1;
++        conversationListRequestGeneration.current += 1;
++        setConversations([]);
++        setConversationsLoading(Boolean(nextSession));
++        setConversationListError(null);
++      } else if (!nextSession) {
++        setConversationsLoading(false);
++      }
++
+       setSession(nextSession);
+-      setConversations([]);
+-      setConversationsLoading(false);
+       setSessionLoading(false);
+     });
+ 
+@@ -104,25 +122,55 @@
+     return data.conversations ?? [];
+   }, []);
+ 
++  const sessionUserId = session?.user.id ?? null;
++
+   useEffect(() => {
+-    if (!session) {
++    if (!sessionUserId) {
+       return;
+     }
+ 
++    const requestGeneration = ++conversationListRequestGeneration.current;
++    const authGeneration = authGenerationRef.current;
++
+     const loadConversations = async () => {
++      setConversationListError(null);
+       setConversationsLoading(true);
+ 
+       try {
+-        setConversations(await fetchConversations());
+-      } catch (error) {
+-        console.error("Failed to load conversations:", error);
++        const loadedConversations = await fetchConversations();
++        if (
++          requestGeneration === conversationListRequestGeneration.current &&
++          authGeneration === authGenerationRef.current
++        ) {
++          setConversations(loadedConversations);
++        }
++      } catch {
++        if (
++          requestGeneration === conversationListRequestGeneration.current &&
++          authGeneration === authGenerationRef.current
++        ) {
++          setConversationListError(
++            "Unable to load conversations. Check your connection and try again."
++          );
++        }
+       } finally {
+-        setConversationsLoading(false);
++        if (
++          requestGeneration === conversationListRequestGeneration.current &&
++          authGeneration === authGenerationRef.current
++        ) {
++          setConversationsLoading(false);
++        }
+       }
+     };
+ 
+     void loadConversations();
+-  }, [fetchConversations, session]);
++
++    return () => {
++      if (requestGeneration === conversationListRequestGeneration.current) {
++        conversationListRequestGeneration.current += 1;
++      }
++    };
++  }, [conversationListReloadKey, fetchConversations, sessionUserId]);
+ 
+   const loadConversation = async (selectedConversationId: string) => {
+     if (loading) {
+@@ -268,11 +316,7 @@
+         setConversationId(data.conversation_id);
+ 
+         if (!conversationId) {
+-          try {
+-            setConversations(await fetchConversations());
+-          } catch (error) {
+-            console.error("Failed to refresh conversations after chat:", error);
+-          }
++          setConversationListReloadKey((key) => key + 1);
+         }
+       }
+ 
+@@ -445,10 +489,24 @@
+           </div>
+ 
+           <div className="mt-3 space-y-1">
+             {conversationsLoading ? (
+               <div className="px-3 py-2 text-sm text-black/40">
+                 Loading conversations...
+               </div>
++            ) : conversationListError ? (
++              <div className="px-3 py-2">
++                <p role="alert" className="text-sm text-red-700">
++                  {conversationListError}
++                </p>
++                <button
++                  type="button"
++                  onClick={() => setConversationListReloadKey((key) => key + 1)}
++                  disabled={conversationsLoading}
++                  className="mt-2 rounded-lg px-3 py-1.5 text-sm font-medium text-black/70 transition hover:bg-black/5 disabled:cursor-not-allowed disabled:opacity-50"
++                >
++                  Retry
++                </button>
++              </div>
+             ) : conversations.length === 0 ? (
+               <div className="px-3 py-2 text-sm text-black/40">
+                 No conversations yet

@@ -3,13 +3,10 @@ import os
 import re
 from typing import Protocol
 
-from dotenv import load_dotenv
 from google import genai
 from google.genai.errors import ServerError
 
 from app.schemas.chat import ChatMessage
-
-load_dotenv()
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +41,9 @@ class AIProvider(Protocol):
         mode: str,
         history: list[ChatMessage],
     ) -> str:
+        ...
+
+    async def close(self) -> None:
         ...
 
 
@@ -120,6 +120,17 @@ class GeminiAIProvider:
             )
 
         self.client = genai.Client(api_key=api_key)
+        self._closed = False
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+
+        self._closed = True
+        try:
+            await self.client.aio.aclose()
+        finally:
+            self.client.close()
 
     async def generate_response(
         self,
@@ -163,15 +174,18 @@ class GeminiAIProvider:
         return response.text
 
 
-ai_provider: AIProvider = GeminiAIProvider()
+def create_gemini_provider() -> AIProvider:
+    return GeminiAIProvider()
 
 
 async def generate_ai_response(
+    provider: AIProvider,
+    *,
     message: str,
     mode: str,
     history: list[ChatMessage],
 ) -> str:
-    return await ai_provider.generate_response(
+    return await provider.generate_response(
         message=message,
         mode=mode,
         history=history,

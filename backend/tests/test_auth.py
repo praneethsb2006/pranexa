@@ -1,7 +1,7 @@
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 from fastapi import Depends, FastAPI
@@ -9,7 +9,10 @@ from fastapi.testclient import TestClient
 from supabase import AuthApiError
 
 from app.api.dependencies.auth import AuthenticatedUser, get_authenticated_user
-from app.database import supabase_client
+from app.database.supabase_client import (
+    UserSupabaseClientResource,
+    create_user_supabase_client,
+)
 
 
 class FakePostgrest:
@@ -33,6 +36,8 @@ class FakeAuth:
             raise AuthApiError("rate-limited", 429, None)
         if token == "unavailable":
             raise httpx.ConnectError("offline")
+        if token == "unexpected":
+            raise RuntimeError("Authentication provider failed unexpectedly.")
         return SimpleNamespace(
             user=SimpleNamespace(
                 id={
@@ -43,15 +48,21 @@ class FakeAuth:
             )
         )
 
-    def close(self):
-        self.client.closed = True
-
-
 class FakeSupabaseClient:
-    def __init__(self):
+    def __init__(self, transport):
         self.postgrest = FakePostgrest()
         self.auth = FakeAuth(self)
+        self.transport = transport
+
+
+class FakeTransport:
+    def __init__(self):
         self.closed = False
+        self.close_calls = 0
+
+    def close(self):
+        self.close_calls += 1
+        self.closed = True
 
 
 class AuthenticationTests(unittest.TestCase):
@@ -64,21 +75,28 @@ class AuthenticationTests(unittest.TestCase):
         ):
             return {"user_id": authenticated_user.user_id}
 
+        @app.get("/lifecycle")
+        def get_lifecycle(
+            authenticated_user: AuthenticatedUser = Depends(get_authenticated_user),
+        ):
+            return {
+                "transport_open": not authenticated_user.supabase.transport.closed
+            }
+
         self.app = app
         self.clients = []
+        self.resources = []
 
-        def create_client(token):
-            client = FakeSupabaseClient()
+        def create_user_client(token):
+            transport = FakeTransport()
+            client = FakeSupabaseClient(transport)
             client.postgrest.auth(token)
             self.clients.append(client)
-            return client
+            resource = UserSupabaseClientResource(client, transport)
+            self.resources.append(resource)
+            return resource
 
-        self.client_factory = patch(
-            "app.api.dependencies.auth.create_user_supabase_client",
-            side_effect=create_client,
-        )
-        self.client_factory.start()
-        self.addCleanup(self.client_factory.stop)
+        app.state.user_supabase_client_factory = create_user_client
         self.http = TestClient(app)
         self.addCleanup(self.http.close)
 
@@ -91,7 +109,7 @@ class AuthenticationTests(unittest.TestCase):
     def test_malformed_authorization_returns_401(self):
         response = self.http.get(
             "/identity",
-            headers={"Authorization": "Bearer token extra"},
+            headers={"Authorization": "****** extra"},
         )
         self.assertEqual(response.status_code, 401)
         self.assertEqual(response.headers["www-authenticate"], "Bearer")
@@ -118,7 +136,7 @@ class AuthenticationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 401)
         self.assertEqual(response.headers["www-authenticate"], "Bearer")
         self.assertNotIn("invalid", response.text)
-        self.assertTrue(self.clients[-1].closed)
+        self.assertEqual(self.resources[-1].transport.close_calls, 1)
 
     def test_expired_token_returns_generic_401(self):
         response = self.http.get(
@@ -144,9 +162,9 @@ class AuthenticationTests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 503)
         self.assertNotIn("offline", response.text)
-        self.assertTrue(self.clients[-1].closed)
+        self.assertEqual(self.resources[-1].transport.close_calls, 1)
 
-    def test_valid_token_returns_verified_user_id_and_closes_client(self):
+    def test_valid_token_returns_verified_user_id_and_closes_transport(self):
         response = self.http.get(
             "/identity",
             headers={"Authorization": "Bearer credential-alpha"},
@@ -154,35 +172,31 @@ class AuthenticationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {"user_id": "user-alpha"})
         self.assertEqual(self.clients[-1].postgrest.token, "credential-alpha")
-        self.assertTrue(self.clients[-1].closed)
+        self.assertEqual(self.resources[-1].transport.close_calls, 1)
         self.assertNotIn("credential-alpha", response.text)
 
-    def test_real_request_clients_are_isolated_and_close_their_http_resources(self):
-        with patch.object(
-            supabase_client,
-            "SUPABASE_PUBLISHABLE_KEY",
-            "test-publishable-key",
+    def test_transport_stays_open_through_request_processing(self):
+        response = self.http.get(
+            "/lifecycle",
+            headers={"Authorization": "Bearer credential-alpha"},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"transport_open": True})
+        self.assertEqual(self.resources[-1].transport.close_calls, 1)
+        self.assertTrue(self.resources[-1].transport.closed)
+
+    def test_unexpected_authentication_error_still_closes_transport(self):
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "^Authentication provider failed unexpectedly\\.$",
         ):
-            first = supabase_client.create_user_supabase_client("token-one")
-            second = supabase_client.create_user_supabase_client("token-two")
+            self.http.get(
+                "/identity",
+                headers={"Authorization": "Bearer unexpected"},
+            )
 
-        first_transport = first.postgrest.session
-        second_transport = second.postgrest.session
-        self.assertIsNot(first, second)
-        self.assertIsNot(first_transport, second_transport)
-        self.assertEqual(
-            first.postgrest.headers["Authorization"],
-            "Bearer token-one",
-        )
-        self.assertEqual(
-            second.postgrest.headers["Authorization"],
-            "Bearer token-two",
-        )
-
-        first.auth.close()
-        second.auth.close()
-        self.assertTrue(first_transport.is_closed)
-        self.assertTrue(second_transport.is_closed)
+        self.assertEqual(self.resources[-1].transport.close_calls, 1)
 
     def test_concurrent_requests_do_not_share_client_or_token(self):
         def request(token):
@@ -201,7 +215,68 @@ class AuthenticationTests(unittest.TestCase):
             {"first", "second"},
         )
         self.assertEqual(len({id(client) for client in self.clients}), 2)
-        self.assertTrue(all(client.closed for client in self.clients))
+        self.assertEqual(len({id(resource.transport) for resource in self.resources}), 2)
+        self.assertTrue(
+            all(resource.transport.close_calls == 1 for resource in self.resources)
+        )
+
+
+class SupabaseClientResourceTests(unittest.TestCase):
+    @patch("app.database.supabase_client.create_client")
+    @patch("app.database.supabase_client.httpx.Client")
+    def test_factory_returns_client_with_its_owned_transport(
+        self,
+        http_client_factory,
+        create_client,
+    ):
+        transport = Mock()
+        client = Mock()
+        http_client_factory.return_value = transport
+        create_client.return_value = client
+
+        with patch.dict(
+            "os.environ",
+            {
+                "SUPABASE_URL": "https://example.supabase.co",
+                "SUPABASE_PUBLISHABLE_KEY": "test-publishable-key",
+            },
+        ):
+            resource = create_user_supabase_client("test-access-token")
+
+        self.assertIs(resource.client, client)
+        self.assertIs(resource.transport, transport)
+        self.assertIs(
+            create_client.call_args.kwargs["options"].httpx_client,
+            transport,
+        )
+        client.postgrest.auth.assert_called_once_with("test-access-token")
+
+        resource.close()
+        resource.close()
+        transport.close.assert_called_once()
+
+    @patch("app.database.supabase_client.create_client")
+    @patch("app.database.supabase_client.httpx.Client")
+    def test_factory_closes_transport_if_client_creation_fails(
+        self,
+        http_client_factory,
+        create_client,
+    ):
+        transport = Mock()
+        http_client_factory.return_value = transport
+        create_client.side_effect = ValueError("client creation failed")
+
+        with patch.dict(
+            "os.environ",
+            {
+                "SUPABASE_URL": "https://example.supabase.co",
+                "SUPABASE_PUBLISHABLE_KEY": "test-publishable-key",
+            },
+        ):
+            with self.assertRaisesRegex(ValueError, "client creation failed"):
+                create_user_supabase_client("test-access-token")
+
+        transport.close.assert_called_once()
 
 
 if __name__ == "__main__":
